@@ -1,0 +1,23 @@
+# Host-built node_modules must never be baked into an image: the image installs its own from the lockfile.
+node_modules
+**/node_modules
+
+# Build/run noise that has no business in an image.
+npm-debug.log*
+logs
+*.log
+.git
+.gitignore
+Dockerfile
+.dockerignore
+
+# Secrets and local settings must never be baked into an image (the deployment supplies them).
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Not needed to run: tests, git hooks and coverage.
+src/test
+src/.husky
+coverage
