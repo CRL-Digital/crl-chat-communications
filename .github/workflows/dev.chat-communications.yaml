@@ -1,0 +1,91 @@
+# Builds this service on every push to dev and rolls it out to client dev (EKS crl-digital-dev, namespace crl-dev).
+# AWS access through GitHub OIDC (role in vars.AWS_CI_ROLE_ARN): no AWS keys or other secrets in this repo.
+# The role may only push to ECR and update deployments / run Jobs in crl-dev; it cannot read Kubernetes Secrets.
+name: dev.chat-communications
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # GitHub OIDC token for AWS
+  contents: read
+
+concurrency:
+  group: client-dev-crl-chat-communications
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: crl-digital-dev-ecr
+  EKS_CLUSTER: crl-digital-dev
+  NAMESPACE: crl-dev
+  DEPLOYMENT: crl-chat-communications
+  TAG_PREFIX: chat-communications_
+  # Run `sequelize-cli db:migrate` with the new image before rolling it out
+  RUN_MIGRATIONS: "true"
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image (tag = commit)
+        run: |
+          TAG="${TAG_PREFIX}${GITHUB_SHA::12}"
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${TAG}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          # ECR tags are immutable: a re-run of the same commit reuses the image that is already there
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "Image $TAG already in ECR, not rebuilding."
+          else
+            docker build -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+
+      - name: Kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+
+      - name: Database migrations (new image)
+        if: env.RUN_MIGRATIONS == 'true'
+        run: |
+          JOB="${DEPLOYMENT}-migrate-${GITHUB_RUN_ID}"
+          # Same pod spec as the deployment (config, secrets, RDS CA), new image, command = migrate
+          kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" -o json | jq --arg job "$JOB" --arg image "$IMAGE" '{
+            apiVersion: "batch/v1", kind: "Job",
+            metadata: {name: $job, namespace: .metadata.namespace, labels: {app: $job}},
+            spec: {backoffLimit: 0, ttlSecondsAfterFinished: 86400, template: {metadata: {labels: {app: $job}},
+              spec: (.spec.template.spec | .restartPolicy = "Never" | .containers = [.containers[0]
+                | .name = "migrate" | .image = $image | .command = ["npx", "sequelize-cli", "db:migrate"]
+                | del(.ports, .startupProbe, .readinessProbe, .livenessProbe)])}}}' | kubectl create -f -
+          if kubectl -n "$NAMESPACE" wait --for=condition=complete "job/$JOB" --timeout=600s; then
+            kubectl -n "$NAMESPACE" logs "job/$JOB" | grep -E "migrat|No migrations" || true
+          else
+            echo "::error::Migration failed; the new version is NOT rolled out."
+            kubectl -n "$NAMESPACE" logs "job/$JOB" --tail=50 || true
+            exit 1
+          fi
+
+      - name: Roll out (rolling update)
+        run: |
+          kubectl -n "$NAMESPACE" set image "deployment/$DEPLOYMENT" "$DEPLOYMENT=$IMAGE"
+          if ! kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=300s; then
+            echo "::error::Rollout did not become ready; rolling back to the previous version."
+            kubectl -n "$NAMESPACE" rollout undo "deployment/$DEPLOYMENT"
+            kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=300s || true
+            exit 1
+          fi
+          echo "### Deployed \`${IMAGE##*/}\` to ${NAMESPACE}/${DEPLOYMENT}" >> "$GITHUB_STEP_SUMMARY"
