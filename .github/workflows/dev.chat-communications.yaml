@@ -52,7 +52,7 @@ jobs:
           if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
             echo "Image $TAG already in ECR, not rebuilding."
           else
-            docker build -t "$IMAGE" .
+            docker build --provenance=false --sbom=false -t "$IMAGE" .
             docker push "$IMAGE"
           fi
 
